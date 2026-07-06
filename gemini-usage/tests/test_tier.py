@@ -1,4 +1,10 @@
-from gemini_usage.tier import KIND_RPD, KIND_RPM, KIND_TPM, build_tier_report
+from gemini_usage.tier import (
+    KIND_RPD,
+    KIND_RPM,
+    KIND_TPM,
+    build_tier_report,
+    max_limits_for_model,
+)
 
 
 def test_parses_free_tier_rpm_and_infers_free(make_quota_info):
@@ -127,6 +133,41 @@ def test_models_filter_boundary_matching(make_quota_info):
     # "gemini-3.1-pro-preview" should match base "gemini-3.1-pro" only.
     report = build_tier_report(quotas, "proj", models=["gemini-3.1-pro-preview"])
     assert {e.model for e in report.entries} == {"gemini-3.1-pro"}
+
+
+def test_max_limits_for_model_takes_highest_and_unlimited(make_quota_info):
+    quotas = [
+        make_quota_info(
+            "t1rpm",
+            "generativelanguage.googleapis.com/generate_content_tier_1_requests",
+            "1/min/{project}",
+            dimension_values=[({"model": "gemini-3.1-pro"}, 25)],
+        ),
+        make_quota_info(
+            "t3rpm",
+            "generativelanguage.googleapis.com/generate_content_tier_3_requests",
+            "1/min/{project}",
+            dimension_values=[({"model": "gemini-3.1-pro"}, 2000)],
+        ),
+        make_quota_info(
+            "t1tpm",
+            "generativelanguage.googleapis.com/generate_content_tier_1_input_token_count",
+            "1/min/{project}",
+            dimension_values=[({"model": "gemini-3.1-pro"}, 5000000)],
+        ),
+        make_quota_info(
+            "t3rpd",
+            "generativelanguage.googleapis.com/generate_content_tier_3_requests_per_day",
+            "1/day/{project}",
+            dimension_values=[({"model": "gemini-3.1-pro"}, -1)],
+        ),
+    ]
+    report = build_tier_report(quotas, "proj")
+    # Look up by the user-facing "-preview" id; matches base gemini-3.1-pro.
+    limits = max_limits_for_model(report, "gemini-3.1-pro-preview")
+    assert limits[KIND_RPM] == 2000  # highest across tiers
+    assert limits[KIND_TPM] == 5000000
+    assert limits[KIND_RPD] == -1  # unlimited beats finite
 
 
 def test_quota_without_dimension_infos_yields_none_value(make_quota_info):

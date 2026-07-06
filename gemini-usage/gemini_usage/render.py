@@ -19,7 +19,7 @@ from rich.table import Table
 from .preflight import API_ENABLED, PreflightResult
 from .probe import CellResult
 from .reference import tier_label
-from .tier import TierReport
+from .tier import TierReport, max_limits_for_model
 
 console = Console()
 err_console = Console(stderr=True)
@@ -170,6 +170,49 @@ def render_probe_results(cells: list[CellResult]) -> None:
             cell.note,
         )
     console.print(table)
+
+
+def render_probe_with_limits(cells: list[CellResult], report: TierReport) -> None:
+    """Combined view: probe concurrency alongside each model's quota limits."""
+    table = Table(
+        title="Concurrency probe + max defined quota (across tiers)",
+        show_header=True,
+        header_style="bold",
+    )
+    table.add_column("Model", no_wrap=True)
+    table.add_column("Region")
+    table.add_column("Max clean\nconcurrency", justify="right")
+    table.add_column("429 at", justify="right")
+    table.add_column("Success/\nTotal", justify="right")
+    table.add_column("p95 ms", justify="right")
+    table.add_column("RPM", justify="right")
+    table.add_column("TPM", justify="right")
+    table.add_column("RPD", justify="right")
+
+    for cell in cells:
+        style = (
+            "red"
+            if not cell.available
+            else ("yellow" if cell.max_clean_concurrency == 0 else "green")
+        )
+        limits = max_limits_for_model(report, cell.model)
+        table.add_row(
+            cell.model,
+            cell.region,
+            f"[{style}]{cell.max_clean_concurrency}[/{style}]",
+            "—" if cell.throttle_onset is None else str(cell.throttle_onset),
+            f"{cell.total_success}/{cell.total_requests}",
+            _ms(cell.p95),
+            _limit(limits["rpm"]),
+            _limit(limits["tpm"]),
+            _limit(limits["rpd"]),
+        )
+    console.print(table)
+    console.print(
+        "[dim]RPM/TPM/RPD = highest quota defined across tiers for the model "
+        "(∞ = unlimited). Concurrency is observed in-flight requests, a different axis "
+        "from per-minute rate.[/dim]"
+    )
 
 
 # --------------------------------------------------------------------------- #

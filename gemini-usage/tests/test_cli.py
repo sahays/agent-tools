@@ -113,6 +113,37 @@ def test_probe_full_flow(fake_creds, passing_preflight, monkeypatch):
     assert "gemini-2.5-flash" in result.output
 
 
+def test_run_combined_view_shows_limits(fake_creds, passing_preflight, monkeypatch):
+    report = TierReport(
+        project="test-proj",
+        service=tier.GEMINI_SERVICE,
+        entries=[
+            QuotaEntry(
+                "q",
+                "generate_content_tier_1_requests",
+                "RPM",
+                "1/min",
+                "tier_1",
+                tier.KIND_RPM,
+                "m",
+                1234,
+                {},
+            )
+        ],
+        inferred_tier="tier_1",
+        inferred_label="Tier 1",
+    )
+    monkeypatch.setattr(cli.tier, "fetch_tier_report", lambda creds, project, models=None: report)
+    monkeypatch.setattr(probe, "_default_call_factory", _fake_call_factory)
+    result = runner.invoke(
+        cli.app,
+        ["run", "--project", "p", "--models", "m", "--regions", "global", "-c", "1", "--yes"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "max defined quota" in result.output  # combined table title
+    assert "1234" in result.output  # the model's RPM limit shown alongside concurrency
+
+
 def test_probe_requires_models(fake_creds):
     result = runner.invoke(cli.app, ["probe", "--project", "p", "--skip-preflight"])
     assert result.exit_code == 1

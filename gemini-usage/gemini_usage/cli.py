@@ -181,7 +181,13 @@ def probe_cmd(
     skip_preflight: bool = SkipPreflightOpt,
     models: str = typer.Option(None, "--models", "-m", help="Comma-separated model ids."),
     regions: str = typer.Option(None, "--regions", "-r", help="Comma-separated regions."),
-    max_concurrency: int = typer.Option(None, "--max-concurrency", help="Ramp ceiling."),
+    max_concurrency: int = typer.Option(
+        None,
+        "--max-concurrency",
+        "-c",
+        show_default="64",
+        help="Ramp ceiling — highest concurrency level to try (env GEMINI_USAGE_MAX_CONCURRENCY).",
+    ),
     prompt: str = typer.Option(None, "--prompt", help="Probe prompt (keep it tiny)."),
     max_output_tokens: int = typer.Option(None, "--max-output-tokens", help="Output cap."),
     timeout: float = typer.Option(None, "--timeout", help="Per-request timeout (s)."),
@@ -237,11 +243,23 @@ def run(
     skip_preflight: bool = SkipPreflightOpt,
     models: str = typer.Option(None, "--models", "-m", help="Comma-separated model ids."),
     regions: str = typer.Option(None, "--regions", "-r", help="Comma-separated regions."),
+    max_concurrency: int = typer.Option(
+        None,
+        "--max-concurrency",
+        "-c",
+        show_default="64",
+        help="Ramp ceiling — highest concurrency level to try (env GEMINI_USAGE_MAX_CONCURRENCY).",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the billable-calls confirmation."),
 ) -> None:
     """Run tier + probe in one pass with a consolidated report."""
     config = resolve_config(
-        project=project, sa_key_file=key_file, use_vm_sa=vm_sa, models=models, regions=regions
+        project=project,
+        sa_key_file=key_file,
+        use_vm_sa=vm_sa,
+        models=models,
+        regions=regions,
+        max_concurrency=max_concurrency,
     )
     if not config.models:
         err_console.print(
@@ -264,8 +282,8 @@ def run(
             }
         )
     else:
+        render.render_probe_with_limits(cells, report)
         render.render_tier_report(report)
-        render.render_probe_results(cells)
 
 
 # --------------------------------------------------------------------------- #

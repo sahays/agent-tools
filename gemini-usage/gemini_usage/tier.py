@@ -155,6 +155,26 @@ def build_tier_report(
     )
 
 
+def max_limits_for_model(report: TierReport, model: str) -> dict[str, int | None]:
+    """Highest defined RPM/TPM/RPD (across all tiers) for a model, for a combined view.
+
+    Values use the Cloud Quotas convention where ``-1`` means unlimited (and beats any
+    finite value). Returns ``None`` for a kind with no matching metric.
+    """
+    best: dict[str, int | None] = {KIND_RPM: None, KIND_TPM: None, KIND_RPD: None}
+    for e in report.entries:
+        if not e.model or e.kind not in best or e.value is None:
+            continue
+        if not _model_matches(e.model, model):
+            continue
+        cur = best[e.kind]
+        if e.value < 0:  # unlimited wins
+            best[e.kind] = -1
+        elif cur is None or (cur >= 0 and e.value > cur):
+            best[e.kind] = e.value
+    return best
+
+
 def _infer_tier(entries: list[QuotaEntry]) -> str:
     """Pick the highest-ranked tier that has at least one positive limit."""
     best = "unknown"
