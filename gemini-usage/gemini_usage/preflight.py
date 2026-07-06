@@ -9,21 +9,59 @@ as an actionable list.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterable
 
 from google.api_core.exceptions import GoogleAPICallError, RetryError
 
-# APIs the tool needs.
-REQUIRED_APIS: tuple[str, ...] = (
-    "cloudquotas.googleapis.com",  # tier / quota lookup
-    "generativelanguage.googleapis.com",  # Gemini Developer API (tier lives here)
-    "aiplatform.googleapis.com",  # Vertex AI (regional concurrency probe)
-)
 
-# Permissions the tool needs to actually do its work.
-REQUIRED_PERMISSIONS: tuple[str, ...] = (
-    "cloudquotas.quotas.get",
-    "aiplatform.endpoints.predict",
+@dataclass(frozen=True)
+class Capability:
+    """A distinct thing the tool can do, plus the APIs/permissions it needs.
+
+    Each command requires only the capabilities it uses, so a caller who has
+    Vertex access but not Cloud Quotas can still run the concurrency probe.
+    """
+
+    key: str  # short id: "tier" / "probe"
+    label: str  # human label for tables
+    used_by: str  # which commands rely on it
+    apis: tuple[str, ...]
+    permissions: tuple[str, ...]
+
+
+TIER_CAPABILITY = Capability(
+    key="tier",
+    label="Tier & limits",
+    used_by="tier, run",
+    apis=(
+        "cloudquotas.googleapis.com",  # tier / quota lookup
+        "generativelanguage.googleapis.com",  # Gemini Developer API (tier lives here)
+    ),
+    permissions=("cloudquotas.quotas.get",),
+)
+PROBE_CAPABILITY = Capability(
+    key="probe",
+    label="Concurrency probe",
+    used_by="probe, run",
+    apis=("aiplatform.googleapis.com",),  # Vertex AI (regional concurrency probe)
+    permissions=("aiplatform.endpoints.predict",),
+)
+CAPABILITIES: tuple[Capability, ...] = (TIER_CAPABILITY, PROBE_CAPABILITY)
+
+
+def _dedupe(items: Iterable[str]) -> tuple[str, ...]:
+    """Order-preserving de-duplication (capabilities may overlap in future)."""
+    seen: dict[str, None] = {}
+    for item in items:
+        seen.setdefault(item, None)
+    return tuple(seen)
+
+
+# The full sets the tool may need, derived from the capabilities above so the two
+# never drift. Individual commands gate on a capability subset (see cli.py).
+REQUIRED_APIS: tuple[str, ...] = _dedupe(api for cap in CAPABILITIES for api in cap.apis)
+REQUIRED_PERMISSIONS: tuple[str, ...] = _dedupe(
+    perm for cap in CAPABILITIES for perm in cap.permissions
 )
 
 # Extra permission needed only for the auto-enable path.
@@ -78,6 +116,46 @@ class PreflightResult:
         apis_ok = all(a.ok for a in self.apis)
         perms_ok = all(p.granted for p in self.permissions if p.permission in REQUIRED_PERMISSIONS)
         return apis_ok and perms_ok
+
+
+@dataclass
+class CapabilityStatus:
+    """Whether a single capability can run, given a preflight result."""
+
+    capability: Capability
+    available: bool
+    missing_apis: list[str] = field(default_factory=list)  # disabled/errored
+    missing_permissions: list[str] = field(default_factory=list)  # not granted
+
+    @property
+    def blockers(self) -> list[str]:
+        """Flat, human-readable reasons the capability is unavailable."""
+        return [f"API disabled: {a}" for a in self.missing_apis] + [
+            f"missing perm: {p}" for p in self.missing_permissions
+        ]
+
+
+def evaluate_capability(result: PreflightResult, cap: Capability) -> CapabilityStatus:
+    """Check a capability's APIs/permissions against a (full) preflight result.
+
+    APIs or permissions the capability needs that weren't probed are treated as
+    missing, so an unchecked requirement never reads as satisfied.
+    """
+    api_state = {a.service: a.ok for a in result.apis}
+    granted = {p.permission for p in result.permissions if p.granted}
+    missing_apis = [svc for svc in cap.apis if not api_state.get(svc, False)]
+    missing_perms = [perm for perm in cap.permissions if perm not in granted]
+    return CapabilityStatus(
+        capability=cap,
+        available=not missing_apis and not missing_perms,
+        missing_apis=missing_apis,
+        missing_permissions=missing_perms,
+    )
+
+
+def evaluate_all(result: PreflightResult) -> list[CapabilityStatus]:
+    """Evaluate every known capability against a preflight result."""
+    return [evaluate_capability(result, cap) for cap in CAPABILITIES]
 
 
 def _service_usage_client(credentials: Any):
@@ -151,10 +229,11 @@ def run_checks(credentials: Any, project: str) -> PreflightResult:
     )
 
 
-def required_help() -> str:
-    """Human-readable list of everything the tool needs, for failure output."""
-    apis = "\n".join(f"  - {s}" for s in REQUIRED_APIS)
-    perms = "\n".join(f"  - {p}" for p in REQUIRED_PERMISSIONS)
+def required_help(capabilities: Iterable[Capability] = CAPABILITIES) -> str:
+    """Human-readable list of what the given capabilities need, for failure output."""
+    caps = tuple(capabilities) or CAPABILITIES
+    apis = "\n".join(f"  - {s}" for s in _dedupe(a for cap in caps for a in cap.apis))
+    perms = "\n".join(f"  - {p}" for p in _dedupe(p for cap in caps for p in cap.permissions))
     return (
         "Required APIs (enable with `gcloud services enable <api> --project <p>`):\n"
         f"{apis}\n"

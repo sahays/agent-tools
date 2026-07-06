@@ -72,3 +72,67 @@ def test_required_help_lists_apis_and_permissions():
         assert api in text
     for perm in preflight.REQUIRED_PERMISSIONS:
         assert perm in text
+
+
+def test_required_help_scoped_to_capability():
+    text = preflight.required_help([preflight.PROBE_CAPABILITY])
+    assert "aiplatform.endpoints.predict" in text
+    assert "aiplatform.googleapis.com" in text
+    # Tier-only requirements must not appear when scoped to the probe capability.
+    assert "cloudquotas.quotas.get" not in text
+    assert "cloudquotas.googleapis.com" not in text
+
+
+def _full_result(granted_perms):
+    """Preflight result with every API enabled and only ``granted_perms`` granted."""
+    all_perms = preflight.REQUIRED_PERMISSIONS + (ENABLE_PERMISSION,)
+    return PreflightResult(
+        apis=[ApiState(s, API_ENABLED) for s in preflight.REQUIRED_APIS],
+        permissions=[PermissionState(p, p in granted_perms) for p in all_perms],
+    )
+
+
+def test_derived_required_sets_cover_capabilities():
+    for cap in preflight.CAPABILITIES:
+        for api in cap.apis:
+            assert api in preflight.REQUIRED_APIS
+        for perm in cap.permissions:
+            assert perm in preflight.REQUIRED_PERMISSIONS
+
+
+def test_evaluate_capability_available_when_all_present():
+    result = _full_result(set(preflight.REQUIRED_PERMISSIONS))
+    for cap in preflight.CAPABILITIES:
+        status = preflight.evaluate_capability(result, cap)
+        assert status.available
+        assert status.blockers == []
+
+
+def test_evaluate_capability_flags_missing_permission():
+    # Vertex granted, Cloud Quotas permission missing.
+    result = _full_result({"aiplatform.endpoints.predict"})
+    probe = preflight.evaluate_capability(result, preflight.PROBE_CAPABILITY)
+    tier = preflight.evaluate_capability(result, preflight.TIER_CAPABILITY)
+    assert probe.available
+    assert not tier.available
+    assert tier.missing_permissions == ["cloudquotas.quotas.get"]
+    assert any("cloudquotas.quotas.get" in b for b in tier.blockers)
+
+
+def test_evaluate_capability_flags_disabled_api():
+    result = _full_result(set(preflight.REQUIRED_PERMISSIONS))
+    # Disable the Vertex API only.
+    result.apis = [
+        ApiState(a.service, API_DISABLED if a.service == "aiplatform.googleapis.com" else a.state)
+        for a in result.apis
+    ]
+    probe = preflight.evaluate_capability(result, preflight.PROBE_CAPABILITY)
+    assert not probe.available
+    assert probe.missing_apis == ["aiplatform.googleapis.com"]
+    # Tier capability is unaffected by a disabled Vertex API.
+    assert preflight.evaluate_capability(result, preflight.TIER_CAPABILITY).available
+
+
+def test_evaluate_all_covers_every_capability():
+    statuses = preflight.evaluate_all(_full_result(set(preflight.REQUIRED_PERMISSIONS)))
+    assert {s.capability.key for s in statuses} == {c.key for c in preflight.CAPABILITIES}

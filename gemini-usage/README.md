@@ -12,6 +12,10 @@ Diagnostic CLI for a Google Cloud project's **Gemini API usage**. It answers two
 > The tier lives on the Gemini Developer API; regional concurrency is a Vertex AI concept.
 > The tool spans both surfaces using the same credentials + project.
 
+The two features are **independent**: each command requires only the permissions it uses, so you
+can measure concurrency even without quota-read access. Run `doctor` to see a feature-availability
+table of exactly what will work — see [Per-command scope & partial access](#per-command-scope--partial-access-degraded-mode).
+
 ---
 
 ## Requirements
@@ -108,8 +112,27 @@ gcloud projects add-iam-policy-binding my-proj --member="serviceAccount:$SA" --r
 > (so `probe` works) but **not** `cloudquotas.quotas.get`, so `tier` needs
 > `roles/cloudquotas.viewer` added.
 
-If preflight can't resolve everything, it prints the full list of required APIs and permissions
-and exits non-zero. Use `--skip-preflight` to bypass the checks and run a command directly.
+### Per-command scope & partial access (degraded mode)
+
+The two features are **decoupled** — each command requires only the capability it uses, so
+missing tier permissions never block the concurrency probe:
+
+| Capability | APIs | Permission | Powers |
+|-----------|------|-----------|--------|
+| **Tier & limits** | `cloudquotas.googleapis.com`, `generativelanguage.googleapis.com` | `cloudquotas.quotas.get` | `tier`, enriches `run` |
+| **Concurrency probe** | `aiplatform.googleapis.com` | `aiplatform.endpoints.predict` | `probe`, `run` |
+
+- `probe` only needs the **Concurrency probe** capability — it runs even if you lack
+  `cloudquotas.quotas.get` (no `--skip-preflight` needed).
+- `tier` only needs the **Tier & limits** capability.
+- `run` requires the probe and treats tier as a **bonus**: if quota permissions are missing it
+  still reports concurrency and shows the RPM/TPM/RPD columns as `n/a` instead of aborting.
+- `doctor` never hard-fails on a single feature — it prints a **feature-availability table**
+  showing exactly what will work and what's blocking the rest.
+
+Preflight exits non-zero only when a command's **own** capability is unmet (it then prints just
+that capability's required APIs/permissions). Use `--skip-preflight` to bypass the checks
+entirely.
 
 ---
 
@@ -134,11 +157,23 @@ env vars.** Precedence for every value: **flag > env var > built-in fallback.**
 
 ## Commands
 
-### `doctor` — go/no-go
-Resolves credentials and runs preflight (APIs + permissions). Nothing billable.
+### `doctor` — go/no-go + feature availability
+Resolves credentials, runs preflight (APIs + permissions), and prints a **feature-availability
+table** so you can see up front what will work. Nothing billable.
 ```bash
-gemini-usage doctor --project my-proj [--vm-sa] [--key-file KEY]
+gemini-usage doctor --project my-proj [--vm-sa] [--key-file KEY] [--json]
 ```
+```text
+Feature availability
+┌────────────────────┬─────────────┬─────────────┬──────────────────────────────────────┐
+│ Feature            │ Used by     │ Status      │ Blockers                             │
+├────────────────────┼─────────────┼─────────────┼──────────────────────────────────────┤
+│ Tier & limits      │ tier, run   │ unavailable │ missing perm: cloudquotas.quotas.get │
+│ Concurrency probe  │ probe, run  │ available   │ —                                    │
+└────────────────────┴─────────────┴─────────────┴──────────────────────────────────────┘
+```
+Exit code is `0` if at least one feature is available (`--json` emits the same per-feature data),
+and `1` only if none are.
 
 ### `tier` — tier & quota limits
 ```bash
@@ -162,6 +197,9 @@ clean concurrency**, the level where throttling began, success/total, and p50/p9
 ```bash
 gemini-usage run --project my-proj --models gemini-2.5-flash --regions us-central1 --yes
 ```
+Prints the combined concurrency + per-model quota table, then the tier detail. If quota
+permissions are missing it **degrades gracefully**: concurrency is still reported and the
+RPM/TPM/RPD columns show `n/a`.
 
 Common flags (all commands): `--project/-p`, `--key-file`, `--vm-sa`, `--json`.
 Preflight-bearing commands also accept `--skip-preflight`; `probe`/`run` accept `--yes`.

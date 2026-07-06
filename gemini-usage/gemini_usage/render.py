@@ -16,7 +16,7 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from .preflight import API_ENABLED, PreflightResult
+from .preflight import API_ENABLED, CapabilityStatus, PreflightResult
 from .probe import CellResult
 from .reference import tier_label
 from .tier import TierReport, max_limits_for_model
@@ -80,6 +80,47 @@ def render_preflight_result(result: PreflightResult) -> None:
             f"[{style}]{'granted' if perm.granted else 'missing'}[/{style}]",
         )
     console.print(table)
+
+
+def render_capabilities(statuses: list[CapabilityStatus]) -> None:
+    """A feature-availability table: what works, and what blocks the rest."""
+    table = Table(title="Feature availability", show_header=True, header_style="bold")
+    table.add_column("Feature")
+    table.add_column("Used by")
+    table.add_column("Status")
+    table.add_column("Blockers")
+
+    for st in statuses:
+        if st.available:
+            status = "[green]available[/green]"
+            blockers = "[green]—[/green]"
+        else:
+            status = "[red]unavailable[/red]"
+            blockers = "[yellow]" + "; ".join(st.blockers) + "[/yellow]"
+        table.add_row(st.capability.label, st.capability.used_by, status, blockers)
+    console.print(table)
+
+
+def doctor_summary(statuses: list[CapabilityStatus]) -> str:
+    """One-line takeaway for ``doctor``: what works and how ``run`` will behave."""
+    by_key = {s.capability.key: s.available for s in statuses}
+    tier_ok = by_key.get("tier", False)
+    probe_ok = by_key.get("probe", False)
+    if tier_ok and probe_ok:
+        return "[green]Doctor: ready.[/green] All features available (tier, probe, run)."
+    if probe_ok and not tier_ok:
+        return (
+            "[yellow]Doctor: partial.[/yellow] Concurrency probe available; tier/limits "
+            "unavailable. `probe` works and `run` shows concurrency with limits omitted; "
+            "`tier` won't work until the blockers above are fixed."
+        )
+    if tier_ok and not probe_ok:
+        return (
+            "[yellow]Doctor: partial.[/yellow] Tier/limits available; concurrency probe "
+            "unavailable. `tier` works, but `probe`/`run` won't until the blockers above "
+            "are fixed."
+        )
+    return "[red]Doctor: no features available.[/red]"
 
 
 # --------------------------------------------------------------------------- #
@@ -172,8 +213,12 @@ def render_probe_results(cells: list[CellResult]) -> None:
     console.print(table)
 
 
-def render_probe_with_limits(cells: list[CellResult], report: TierReport) -> None:
-    """Combined view: probe concurrency alongside each model's quota limits."""
+def render_probe_with_limits(cells: list[CellResult], report: TierReport | None) -> None:
+    """Combined view: probe concurrency alongside each model's quota limits.
+
+    ``report`` is ``None`` when tier/limits couldn't be read (e.g. the caller lacks
+    ``cloudquotas.quotas.get``); the RPM/TPM/RPD columns then show ``n/a``.
+    """
     table = Table(
         title="Concurrency probe + max defined quota (across tiers)",
         show_header=True,
@@ -189,13 +234,14 @@ def render_probe_with_limits(cells: list[CellResult], report: TierReport) -> Non
     table.add_column("TPM", justify="right")
     table.add_column("RPD", justify="right")
 
+    na = "[dim]n/a[/dim]"
     for cell in cells:
         style = (
             "red"
             if not cell.available
             else ("yellow" if cell.max_clean_concurrency == 0 else "green")
         )
-        limits = max_limits_for_model(report, cell.model)
+        limits = max_limits_for_model(report, cell.model) if report is not None else None
         table.add_row(
             cell.model,
             cell.region,
@@ -203,21 +249,41 @@ def render_probe_with_limits(cells: list[CellResult], report: TierReport) -> Non
             "—" if cell.throttle_onset is None else str(cell.throttle_onset),
             f"{cell.total_success}/{cell.total_requests}",
             _ms(cell.p95),
-            _limit(limits["rpm"]),
-            _limit(limits["tpm"]),
-            _limit(limits["rpd"]),
+            na if limits is None else _limit(limits["rpm"]),
+            na if limits is None else _limit(limits["tpm"]),
+            na if limits is None else _limit(limits["rpd"]),
         )
     console.print(table)
-    console.print(
-        "[dim]RPM/TPM/RPD = highest quota defined across tiers for the model "
-        "(∞ = unlimited). Concurrency is observed in-flight requests, a different axis "
-        "from per-minute rate.[/dim]"
-    )
+    if report is None:
+        console.print(
+            "[dim]RPM/TPM/RPD unavailable — tier/limits not read (missing "
+            "cloudquotas.quotas.get). Concurrency is observed in-flight requests.[/dim]"
+        )
+    else:
+        console.print(
+            "[dim]RPM/TPM/RPD = highest quota defined across tiers for the model "
+            "(∞ = unlimited). Concurrency is observed in-flight requests, a different axis "
+            "from per-minute rate.[/dim]"
+        )
 
 
 # --------------------------------------------------------------------------- #
 # JSON
 # --------------------------------------------------------------------------- #
+def capabilities_to_dict(statuses: list[CapabilityStatus]) -> list[dict[str, Any]]:
+    return [
+        {
+            "key": s.capability.key,
+            "label": s.capability.label,
+            "used_by": s.capability.used_by,
+            "available": s.available,
+            "missing_apis": s.missing_apis,
+            "missing_permissions": s.missing_permissions,
+        }
+        for s in statuses
+    ]
+
+
 def tier_report_to_dict(report: TierReport) -> dict[str, Any]:
     return {
         "project": report.project,

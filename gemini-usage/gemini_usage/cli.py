@@ -10,6 +10,7 @@ Commands:
 from __future__ import annotations
 
 import asyncio
+from typing import Sequence
 
 import typer
 from google.api_core.exceptions import GoogleAPICallError
@@ -76,18 +77,33 @@ def _preflight(
     resolved: auth.ResolvedCredentials,
     project: str,
     *,
+    required: Sequence[preflight.Capability],
     skip: bool,
     json_out: bool,
     allow_enable: bool = True,
-) -> None:
-    """Run preflight, optionally auto-enabling APIs. Exits non-zero if unresolved."""
+    show_features: bool = False,
+) -> preflight.PreflightResult | None:
+    """Run preflight, optionally auto-enabling APIs.
+
+    Gates only on the ``required`` capabilities: exits non-zero if one of them is
+    unavailable, but reports the rest without blocking. When ``show_features`` is set,
+    also renders the per-feature availability table. Returns the ``PreflightResult``
+    (or ``None`` when skipped) so callers can decide which optional features to attempt.
+    """
     if skip:
-        return
+        return None
+
     with console.status("[bold]Running preflight checks...[/bold]"):
         result = preflight.run_checks(resolved.credentials, project)
 
-    if not json_out:
-        render.render_preflight_result(result)
+    def _render(res: preflight.PreflightResult) -> None:
+        if json_out:
+            return
+        if show_features:
+            render.render_capabilities(preflight.evaluate_all(res))
+        render.render_preflight_result(res)
+
+    _render(result)
 
     # Offer to enable any disabled APIs.
     if result.disabled_apis:
@@ -104,20 +120,26 @@ def _preflight(
                     preflight.enable_apis(resolved.credentials, project, result.disabled_apis)
                 console.print("[green]APIs enabled.[/green]")
                 result = preflight.run_checks(resolved.credentials, project)
-                if not json_out:
-                    render.render_preflight_result(result)
+                _render(result)
             except Exception as exc:  # noqa: BLE001 - surface enable failures cleanly
                 err_console.print(f"[red]Failed to enable APIs: {exc}[/red]")
 
-    if not result.ok:
+    unmet = [c for c in required if not preflight.evaluate_capability(result, c).available]
+    if unmet:
         err_console.print("\n[red]Preflight failed.[/red] The tool needs:")
-        err_console.print(preflight.required_help())
+        err_console.print(preflight.required_help(unmet))
         raise typer.Exit(code=1)
+    return result
 
 
 def _prepare(
-    config: Config, *, skip_preflight: bool, json_out: bool
-) -> tuple[auth.ResolvedCredentials, str]:
+    config: Config,
+    *,
+    required: Sequence[preflight.Capability],
+    skip_preflight: bool,
+    json_out: bool,
+    show_features: bool = False,
+) -> tuple[auth.ResolvedCredentials, str, preflight.PreflightResult | None]:
     resolved = _authenticate(config)
     project = _require_project(config, resolved)
     if not json_out:
@@ -126,8 +148,15 @@ def _prepare(
             + (f" ({resolved.account})" if resolved.account else "")
             + f" | project: {project}[/dim]"
         )
-    _preflight(resolved, project, skip=skip_preflight, json_out=json_out)
-    return resolved, project
+    result = _preflight(
+        resolved,
+        project,
+        required=required,
+        skip=skip_preflight,
+        json_out=json_out,
+        show_features=show_features,
+    )
+    return resolved, project, result
 
 
 def _fetch_tier(
@@ -146,6 +175,21 @@ def _fetch_tier(
         raise typer.Exit(code=1) from exc
 
 
+def _try_fetch_tier(
+    resolved: auth.ResolvedCredentials, project: str, models: list[str] | None = None
+) -> tier.TierReport | None:
+    """Best-effort tier query for ``run``: on API error, warn and return None."""
+    try:
+        with console.status("[bold]Querying Cloud Quotas...[/bold]"):
+            return tier.fetch_tier_report(resolved.credentials, project, models=models)
+    except GoogleAPICallError as exc:
+        err_console.print(
+            f"[yellow]Tier/limits unavailable:[/yellow] {getattr(exc, 'message', exc)} "
+            "[dim](showing concurrency only)[/dim]"
+        )
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # Commands
 # --------------------------------------------------------------------------- #
@@ -162,7 +206,12 @@ def tier_cmd(
 ) -> None:
     """Show the project's Gemini API tier and per-model quota limits."""
     config = resolve_config(project=project, sa_key_file=key_file, use_vm_sa=vm_sa, models=models)
-    resolved, proj = _prepare(config, skip_preflight=skip_preflight, json_out=json_out)
+    resolved, proj, _ = _prepare(
+        config,
+        required=[preflight.TIER_CAPABILITY],
+        skip_preflight=skip_preflight,
+        json_out=json_out,
+    )
 
     report = _fetch_tier(resolved, proj, models=config.models or None)
 
@@ -211,7 +260,12 @@ def probe_cmd(
         )
         raise typer.Exit(code=1)
 
-    resolved, proj = _prepare(config, skip_preflight=skip_preflight, json_out=json_out)
+    resolved, proj, _ = _prepare(
+        config,
+        required=[preflight.PROBE_CAPABILITY],
+        skip_preflight=skip_preflight,
+        json_out=json_out,
+    )
     _confirm_probe(config, yes=yes, json_out=json_out)
     cells = _run_probe(config, resolved, proj, json_out=json_out)
 
@@ -228,10 +282,31 @@ def doctor(
     vm_sa: bool = VmSaOpt,
     json_out: bool = JsonOpt,
 ) -> None:
-    """Auth + preflight only: a fast go/no-go before a full run."""
+    """Auth + preflight, with a per-feature availability table (what will work)."""
     config = resolve_config(project=project, sa_key_file=key_file, use_vm_sa=vm_sa)
-    _prepare(config, skip_preflight=False, json_out=json_out)
-    console.print("[green]Doctor: ready.[/green] Credentials and preflight look good.")
+    # required=[] so no single feature hard-fails; the table reports each one.
+    resolved, proj, result = _prepare(
+        config, required=[], skip_preflight=False, json_out=json_out, show_features=True
+    )
+    statuses = preflight.evaluate_all(result)
+    available = [s for s in statuses if s.available]
+
+    if json_out:
+        render.print_json(
+            {
+                "project": proj,
+                "auth": {"source": resolved.source, "account": resolved.account},
+                "features": render.capabilities_to_dict(statuses),
+            }
+        )
+    if not available:
+        err_console.print(
+            "\n[red]Doctor: no features available.[/red] "
+            "Fix the blockers above (enable APIs / grant permissions), then re-run."
+        )
+        raise typer.Exit(code=1)
+    if not json_out:
+        console.print(render.doctor_summary(statuses))
 
 
 @app.command()
@@ -267,9 +342,26 @@ def run(
         )
         raise typer.Exit(code=1)
 
-    resolved, proj = _prepare(config, skip_preflight=skip_preflight, json_out=json_out)
+    resolved, proj, pf = _prepare(
+        config,
+        required=[preflight.PROBE_CAPABILITY],
+        skip_preflight=skip_preflight,
+        json_out=json_out,
+    )
 
-    report = _fetch_tier(resolved, proj, models=config.models or None)
+    # Tier/limits is a bonus: attempt it only when the capability looks available
+    # (or preflight was skipped), and never let its failure abort the probe.
+    tier_available = (
+        pf is None or preflight.evaluate_capability(pf, preflight.TIER_CAPABILITY).available
+    )
+    report: tier.TierReport | None = None
+    if tier_available:
+        report = _try_fetch_tier(resolved, proj, models=config.models or None)
+    elif not json_out:
+        console.print(
+            "[dim]Skipping tier/limits (missing cloudquotas.quotas.get); "
+            "showing concurrency only.[/dim]"
+        )
 
     _confirm_probe(config, yes=yes, json_out=json_out)
     cells = _run_probe(config, resolved, proj, json_out=json_out)
@@ -277,13 +369,14 @@ def run(
     if json_out:
         render.print_json(
             {
-                "tier": render.tier_report_to_dict(report),
+                "tier": render.tier_report_to_dict(report) if report is not None else None,
                 "probe": render.probe_results_to_dict(cells),
             }
         )
     else:
         render.render_probe_with_limits(cells, report)
-        render.render_tier_report(report)
+        if report is not None:
+            render.render_tier_report(report)
 
 
 # --------------------------------------------------------------------------- #
